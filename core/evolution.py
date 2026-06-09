@@ -1,523 +1,394 @@
-"""
-EvoSkill 引擎 — 技能自进化循环
-执行 → 失败收集 → 根因分析 → 技能提案 → 构建 → 验证 → 入库
-"""
-from __future__ import annotations
-import time
+"""EvoSkill 进化引擎核心逻辑"""
+
 import uuid
-import sys
-import logging
-import subprocess
-import tempfile
-import os
-from typing import List, Dict, Any, Optional, Callable
-from dataclasses import asdict
-import json
-
+import copy
+from pathlib import Path
+from typing import Dict, List, Optional, Any
 from .models import (
-    TaskRecord, TaskOutcome, FailureCase, EvolutionProposal,
-    SkillManifest, SkillStatus
+    Skill,
+    FailureType,
+    ErrorAppendixEntry,
+    FixAttempt,
+    AttemptOutcome,
+    SkillSnapshot,
 )
+from .llm import call_llm, LLMError
 from .skill_store import SkillStore
-from .llm import LLMBackend, Message
-
-logger = logging.getLogger(__name__)
+from .rules_guard import ClassificationRulesGuard
 
 
-# ==========================================
-# 执行层：运行任务并收集结果
-# ==========================================
-
-class TaskExecutor:
-    """任务执行器 — 尝试用已有技能完成任务"""
-
-    def __init__(self, skill_store: SkillStore, llm: LLMBackend):
-        self.skill_store = skill_store
-        self.llm = llm
-
-    def execute(self, task_desc: str, context: Dict[str, Any],
-                retry_count: int = 0) -> TaskRecord:
-        """执行任务，返回记录"""
-        task_id = str(uuid.uuid4())[:8]
-        start = time.time()
-        trace = []
-
-        # Step 1: 技能匹配
-        trace.append(f"[尝试 #{retry_count + 1}] 寻找匹配技能...")
-        skill = self._match_skill(task_desc, context)
-        if skill:
-            trace.append(f"找到技能: {skill.name}@{skill.version}")
-            # Step 2: 执行技能
-            outcome, output, error = self._run_skill(skill, task_desc, context)
-        else:
-            trace.append("无匹配技能，尝试 LLM 直接执行")
-            outcome, output, error = self._llm_execute(task_desc, context)
-
-        duration = int((time.time() - start) * 1000)
-        return TaskRecord(
-            task_id=task_id,
-            task_description=task_desc,
-            outcome=outcome,
-            skill_used=skill.name if skill else None,
-            output=output,
-            error=error,
-            trace=trace,
-            duration_ms=duration
-        )
-
-    def _match_skill(self, task_desc: str, context: Dict) -> Optional[SkillManifest]:
-        """LLM 驱动的技能匹配"""
-        skills = self.skill_store.list_skills(status=SkillStatus.APPROVED)
-        if not skills:
-            return None
-
-        skill_list = "\n".join(
-            f"- {s.name} (v{s.version}): {s.description} [{', '.join(s.capabilities)}]"
-            for s in skills
-        )
-        messages = [
-            Message("system", "你是技能匹配器。根据任务描述选择最合适的技能，只输出技能名，无匹配输出 NONE。"),
-            Message("user", f"可用技能:\n{skill_list}\n\n任务: {task_desc}")
-        ]
-        resp = self.llm.chat(messages)
-        chosen = resp.content.strip()
-        if chosen == "NONE":
-            return None
-        return self.skill_store.get_skill(chosen)
-
-    def _run_skill(self, skill: SkillManifest, task_desc: str,
-                   context: Dict) -> tuple[TaskOutcome, Any, Optional[str]]:
-        """沙箱执行技能代码"""
-        code = self.skill_store.load_skill_code(skill.name)
-        if not code:
-            return TaskOutcome.FAILURE, None, f"技能 {skill.name} 代码文件不存在"
-
-        tmp_path = None
-        try:
-            with tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False,
-                                              encoding='utf-8') as f:
-                f.write(code)
-                tmp_path = f.name
-
-            python_exe = sys.executable or 'python3'
-            # 构造调用脚本：导入技能模块的 run() 并传入上下文
-            caller = (
-                f"import sys, json, inspect\n"
-                f"sys.path.insert(0, '{os.path.dirname(tmp_path)}')\n"
-                f"import importlib.util\n"
-                f"spec = importlib.util.spec_from_file_location('skill_mod', '{tmp_path}')\n"
-                f"mod = importlib.util.module_from_spec(spec)\n"
-                f"spec.loader.exec_module(mod)\n"
-                f"ctx = json.loads(sys.stdin.read())\n"
-                f"task = ctx.pop('__task_desc__', '')\n"
-                f"sig = inspect.signature(mod.run)\n"
-                f"if len(sig.parameters) >= 2:\n"
-                f"    result = mod.run(task, ctx)\n"
-                f"else:\n"
-                f"    result = mod.run(json.dumps(ctx, ensure_ascii=False))\n"
-                f"print(result)\n"
-            )
-            input_data = json.dumps({**context, "__task_desc__": task_desc}, ensure_ascii=False)
-
-            result = subprocess.run(
-                [python_exe, '-c', caller],
-                input=input_data,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            if result.returncode == 0:
-                return TaskOutcome.SUCCESS, result.stdout.strip(), None
-            else:
-                return TaskOutcome.FAILURE, None, result.stderr.strip()
-        except subprocess.TimeoutExpired:
-            return TaskOutcome.TIMEOUT, None, "技能执行超时 (30s)"
-        except Exception as e:
-            return TaskOutcome.FAILURE, None, str(e)
-        finally:
-            if tmp_path and os.path.exists(tmp_path):
-                os.unlink(tmp_path)
-
-    def _llm_execute(self, task_desc: str, context: Dict) -> tuple[TaskOutcome, Any, None]:
-        """无技能时，LLM 直接尝试"""
-        messages = [
-            Message("system", "你是一个通用任务执行器。直接输出结果，不要解释。"),
-            Message("user", f"任务: {task_desc}\n上下文: {context}")
-        ]
-        resp = self.llm.chat(messages)
-        return TaskOutcome.SUCCESS, resp.content, None
-
-
-# ==========================================
-# 分析层：根因分析与进化提案
-# ==========================================
-
-class FailureAnalyzer:
-    """失败分析器 — 识别模式、生成进化提案"""
-
-    def __init__(self, llm: LLMBackend):
-        self.llm = llm
-
-    def analyze(self, failures: List[FailureCase]) -> List[EvolutionProposal]:
-        """批量分析失败案例，生成进化提案"""
-        if not failures:
-            return []
-
-        # 按失败原因聚类
-        failure_summary = self._cluster_failures(failures)
-
-        messages = [
-            Message("system", """你是 EvoSkill 进化分析师。分析失败案例，输出 JSON 数组提案。
-每个提案格式:
-{"proposal_type": "NEW_SKILL|UPGRADE_SKILL|REWRITE_STRATEGY", "target": "技能名", "reason": "原因", "expected_improvement": "预期改进", "risk_level": "low|medium|high"}
-只输出 JSON 数组，不要其他文字。"""),
-            Message("user", f"失败案例汇总:\n{failure_summary}")
-        ]
-
-        resp = self.llm.chat(messages, temperature=0.3)
-
-        # 解析提案
-        proposals = []
-        try:
-            raw = resp.content.strip()
-            # 提取 JSON 部分
-            if raw.startswith("```"):
-                raw = raw.split("```")[1]
-                if raw.startswith("json"):
-                    raw = raw[4:]
-            items = json.loads(raw) if raw.startswith("[") else []
-            for item in items:
-                proposals.append(EvolutionProposal(
-                    proposal_type=item.get("proposal_type", "NEW_SKILL"),
-                    target=item.get("target", "Unknown"),
-                    reason=item.get("reason", ""),
-                    expected_improvement=item.get("expected_improvement", ""),
-                    risk_level=item.get("risk_level", "low"),
-                ))
-        except Exception as e:
-            logger.error(f"解析进化提案失败: {e}")
-            # 降级：生成通用提案
-            proposals.append(EvolutionProposal(
-                proposal_type="NEW_SKILL",
-                target=f"AutoFix_{uuid.uuid4().hex[:6]}",
-                reason=f"分析解析失败，生成通用修复技能。原始错误: {failures[0].task.error}",
-            ))
-
-        return proposals
-
-    def _cluster_failures(self, failures: List[FailureCase]) -> str:
-        """聚类失败信息为文本摘要"""
-        lines = []
-        for i, f in enumerate(failures):
-            lines.append(
-                f"[{i+1}] 任务: {f.task.task_description}\n"
-                f"    错误: {f.task.error}\n"
-                f"    使用技能: {f.task.skill_used or '无'}\n"
-                f"    上下文: {str(f.context)[:200]}"
-            )
-        return "\n".join(lines)
-
-
-# ==========================================
-# 构建层：技能代码生成
-# ==========================================
-
-class SkillBuilder:
-    """技能构建器 — LLM 生成技能代码"""
-
-    def __init__(self, llm: LLMBackend):
-        self.llm = llm
-
-    def build(self, proposal: EvolutionProposal,
-              related_failures: List[FailureCase]) -> tuple[SkillManifest, str, str]:
-        """
-        根据提案生成技能代码
-        返回: (manifest, code, test_code)
-        """
-        # 收集上下文
-        context = "\n".join(
-            f"- 任务: {f.task.task_description}\n  错误: {f.task.error}"
-            for f in related_failures[:5]
-        )
-
-        messages = [
-            Message("system", """你是 EvoSkill 技能构建器。根据提案生成 Python 技能代码。
-
-输出格式（严格遵守，不要输出其他内容）：
-===MANIFEST===
-{"name": "...", "version": "1.0", "description": "...", "capabilities": ["..."], "input_schema": {...}, "output_schema": {...}}
-===CODE===
-(主代码，包含 run(input_data: str) -> str 函数)
-===TEST===
-(测试代码，包含 test_run() 函数，用 assert 验证)"""),
-            Message("user", f"""提案类型: {proposal.proposal_type}
-目标: {proposal.target}
-原因: {proposal.reason}
-预期改进: {proposal.expected_improvement}
-
-相关失败案例:
-{context}""")
-        ]
-
-        resp = self.llm.chat(messages, temperature=0.4, max_tokens=4096)
-        return self._parse_response(resp.content, proposal)
-
-    def _parse_response(self, content: str, proposal: EvolutionProposal):
-        """解析 LLM 输出为结构化技能"""
-        sections = content.split("===")
-
-        manifest_data = {}
-        code = "# Auto-generated skill\n\ndef run(input_data: str) -> str:\n    return input_data\n"
-        test_code = "def test_run():\n    assert True\n"
-
-        for i, section in enumerate(sections):
-            stripped = section.strip()
-            if stripped.startswith("MANIFEST"):
-                # 下一段是 manifest JSON
-                if i + 1 < len(sections):
-                    try:
-                        raw = sections[i + 1].strip()
-                        if raw.startswith("```"):
-                            raw = raw.split("```")[1]
-                        manifest_data = json.loads(raw) if raw.startswith("{") else {}
-                    except:
-                        pass
-            elif stripped.startswith("CODE"):
-                if i + 1 < len(sections):
-                    code = sections[i + 1].strip()
-                    if code.startswith("```python"):
-                        code = code[9:]
-                    if code.endswith("```"):
-                        code = code[:-3]
-                    code = code.strip()
-            elif stripped.startswith("TEST"):
-                if i + 1 < len(sections):
-                    test_code = sections[i + 1].strip()
-                    if test_code.startswith("```python"):
-                        test_code = test_code[9:]
-                    if test_code.endswith("```"):
-                        test_code = test_code[:-3]
-                    test_code = test_code.strip()
-
-        manifest = SkillManifest(
-            name=manifest_data.get("name", proposal.target),
-            version=manifest_data.get("version", "1.0"),
-            description=manifest_data.get("description", proposal.reason),
-            capabilities=manifest_data.get("capabilities", []),
-            input_schema=manifest_data.get("input_schema", {}),
-            output_schema=manifest_data.get("output_schema", {}),
-        )
-        return manifest, code, test_code
-
-
-# ==========================================
-# 验证层：测试新技能
-# ==========================================
-
-class SkillValidator:
-    """技能验证器 — 沙箱运行测试"""
-
-    def validate(self, manifest: SkillManifest, code: str,
-                 test_code: str) -> tuple[bool, str]:
-        """
-        验证技能代码是否可运行
-        返回: (通过?, 日志)
-        """
-        with tempfile.TemporaryDirectory() as tmpdir:
-            # 写入代码
-            code_path = os.path.join(tmpdir, "main.py")
-            test_path = os.path.join(tmpdir, "test_main.py")
-
-            with open(code_path, 'w', encoding='utf-8') as f:
-                f.write(code)
-            with open(test_path, 'w', encoding='utf-8') as f:
-                f.write(test_code)
-
-            # 基础语法检查
-            try:
-                compile(code, code_path, 'exec')
-            except SyntaxError as e:
-                return False, f"语法错误: {e}"
-
-            # 运行测试
-            try:
-                # 注入 run 函数到测试环境
-                test_with_import = f"import sys\nsys.path.insert(0, '{tmpdir}')\nfrom main import run\n\n{test_code}"
-                with open(test_path, 'w', encoding='utf-8') as f:
-                    f.write(test_with_import)
-
-                # 优先用 pytest，不存在则降级为直接执行测试函数
-                python_exe = sys.executable or 'python3'
-                try:
-                    # 检查 pytest 是否可用
-                    check = subprocess.run(
-                        [python_exe, '-c', 'import pytest'],
-                        capture_output=True, timeout=5
-                    )
-                    has_pytest = (check.returncode == 0)
-                except Exception:
-                    has_pytest = False
-
-                if has_pytest:
-                    result = subprocess.run(
-                        [python_exe, '-m', 'pytest', test_path, '-v', '--tb=short'],
-                        capture_output=True, text=True, timeout=15,
-                        cwd=tmpdir
-                    )
-                    if result.returncode == 0:
-                        return True, result.stdout
-                    else:
-                        return False, result.stdout + "\n" + result.stderr
-                else:
-                    # 降级：直接导入测试文件并运行 test_* 函数
-                    fallback_code = (
-                        f"import sys, traceback\n"
-                        f"sys.path.insert(0, '{tmpdir}')\n"
-                        f"from main import run\n"
-                        f"import importlib.util\n"
-                        f"spec = importlib.util.spec_from_file_location('test_mod', '{test_path}')\n"
-                        f"mod = importlib.util.module_from_spec(spec)\n"
-                        f"spec.loader.exec_module(mod)\n"
-                        f"tests = [v for k, v in vars(mod).items() if k.startswith('test_')]\n"
-                        f"passed, failed = 0, 0\n"
-                        f"for t in tests:\n"
-                        f"    try:\n"
-                        f"        t()\n"
-                        f"        passed += 1\n"
-                        f"        print(f'PASS: {{t.__name__}}')\n"
-                        f"    except Exception as e:\n"
-                        f"        failed += 1\n"
-                        f"        print(f'FAIL: {{t.__name__}}: {{e}}')\n"
-                        f"if failed > 0:\n"
-                        f"    sys.exit(1)\n"
-                    )
-                    result = subprocess.run(
-                        [python_exe, '-c', fallback_code],
-                        capture_output=True, text=True, timeout=15,
-                        cwd=tmpdir
-                    )
-                    if result.returncode == 0:
-                        return True, result.stdout
-                    else:
-                        return False, result.stdout + "\n" + result.stderr
-            except subprocess.TimeoutExpired:
-                return False, "测试超时"
-            except Exception as e:
-                return False, f"测试执行异常: {e}"
-
-
-# ==========================================
-# EvoSkill 主引擎
-# ==========================================
-
-class EvoSkillEngine:
+class SelfEvolvingSkillEngine:
     """
-    EvoSkill 完整进化引擎
-
-    循环: 执行 → 失败收集 → 分析 → 提案 → 构建 → 验证 → 入库
+    自我进化技能引擎
+    
+    核心机制：
+    - 固定核心规则保护
+    - 动态错误附录学习
+    - 快照+回滚机制
+    - LLM 驱动修复
     """
 
-    def __init__(self, skill_store: SkillStore, llm: LLMBackend,
-                 max_retries: int = 3, min_failures_to_evolve: int = 3,
-                 auto_approve: bool = False):
-        self.skill_store = skill_store
-        self.executor = TaskExecutor(skill_store, llm)
-        self.analyzer = FailureAnalyzer(llm)
-        self.builder = SkillBuilder(llm)
-        self.validator = SkillValidator()
-        self.max_retries = max_retries
-        self.min_failures_to_evolve = min_failures_to_evolve
-        self.auto_approve = auto_approve
+    # 回归检测阈值：修复后错误数超过此倍数则触发回滚
+    REGRESSION_MULTIPLIER = 1.5
+    # 最少需要多少次错误才能触发回归检测（避免冷启动误判）
+    MIN_ERRORS_FOR_REGRESSION = 1
+    # 每个技能最多保留多少个快照
+    MAX_SNAPSHOTS_PER_SKILL = 10
+    # 附录最大条目数
+    MAX_APPENDIX_SIZE = 1000
 
-        self._failure_buffer: List[FailureCase] = []
-        self._task_history: List[TaskRecord] = []
-        self._evolution_count = 0
-
-    def run(self, task_desc: str, context: Dict[str, Any] = None) -> TaskRecord:
+    def __init__(self, data_dir: Optional[Path] = None):
         """
-        运行任务（带自动进化重试）
-
-        如果任务失败，会尝试：
-        1. 重试已有技能
-        2. 失败积累到阈值后触发进化
-        3. 用新生成的技能重试
+        Args:
+            data_dir: 数据存储目录
         """
-        context = context or {}
+        self.data_dir = Path(data_dir) if data_dir else Path("./data")
+        self.store = SkillStore(self.data_dir)
+        
+        self.skill_registry: Dict[str, Skill] = {}
+        self.appendix_vector_store: List[ErrorAppendixEntry] = []
+        self.fix_history: List[FixAttempt] = []
+        self._snapshots: Dict[str, List[SkillSnapshot]] = {}
+        
+        # 评估规则保护
+        self.rules_guard = ClassificationRulesGuard(
+            self.data_dir / "classification_rules.json"
+        )
+        
+        # 启动时加载
+        self._load_all()
 
-        for attempt in range(self.max_retries):
-            record = self.executor.execute(task_desc, context, attempt)
-            self._task_history.append(record)
+    def _load_all(self):
+        """从存储加载所有数据"""
+        skills = self.store.list_skills()
+        for skill in skills:
+            self.skill_registry[skill.skill_id] = skill
+            print(f"📂 加载技能: {skill.name} (v{skill.version})")
 
-            if record.outcome == TaskOutcome.SUCCESS:
-                logger.info(f"任务成功 [{record.task_id}] {record.duration_ms}ms")
-                return record
+        self.appendix_vector_store = self.store.load_appendix()
+        if self.appendix_vector_store:
+            print(f"📂 加载附录: {len(self.appendix_vector_store)} 条记录")
 
-            # 记录失败
-            failure = FailureCase(task=record, context=context)
-            self._failure_buffer.append(failure)
-            logger.warning(f"任务失败 [{record.task_id}]: {record.error}")
+        self.fix_history = self.store.load_fix_history()
+        if self.fix_history:
+            print(f"📂 加载修复历史: {len(self.fix_history)} 条记录")
 
-            # 检查是否触发进化
-            if len(self._failure_buffer) >= self.min_failures_to_evolve:
-                evolved = self._evolve()
-                if evolved:
-                    logger.info("进化完成，重试任务...")
-                    continue
+        # 加载快照
+        for skill_id in self.skill_registry.keys():
+            snapshots = self.store.load_snapshots(skill_id)
+            if snapshots:
+                self._snapshots[skill_id] = snapshots
+                print(f"📂 加载快照: {skill_id} ({len(snapshots)} 个)")
 
-        return record  # 返回最后一次的记录
+    # ========== 阶段1: 生成 ==========
 
-    def _evolve(self) -> bool:
-        """执行进化循环"""
-        self._evolution_count += 1
-        logger.info(f"=== 开始第 {self._evolution_count} 次进化 ===")
+    def generate_skill_draft(self, llm_output: Dict[str, Any]) -> Optional[Skill]:
+        """
+        生成技能草案
+        
+        Args:
+            llm_output: 包含 name, fixed_core_rules, steps 的字典
+        
+        Returns:
+            生成的技能对象
+        """
+        try:
+            skill = Skill(
+                skill_id=str(uuid.uuid4())[:8],
+                name=llm_output["name"],
+                version="v0.1",
+                fixed_core_rules=llm_output["fixed_core_rules"],
+                steps=llm_output.get("steps", []),
+            )
+            self.skill_registry[skill.skill_id] = skill
+            self.store.save_skill(skill)
+            print(f"✅ 技能草案 [{skill.name}] 生成成功")
+            return skill
+        except KeyError as e:
+            print(f"❌ 技能生成失败: LLM输出缺失关键字段 {e}")
+            return None
 
-        # 1. 分析失败
-        proposals = self.analyzer.analyze(self._failure_buffer)
-        if not proposals:
-            logger.warning("未生成有效提案")
+    # ========== 阶段2: 校验 ==========
+
+    def validate_core_rules(self, skill: Skill) -> bool:
+        """
+        符号验证器校验（独立于 LLM 的确定性代码）
+        
+        Args:
+            skill: 要校验的技能
+        
+        Returns:
+            校验是否通过
+        """
+        rules = skill.fixed_core_rules
+
+        # 通用校验
+        if rules.get("max_retries", 0) < 0:
+            print("🚫 符号验证拦截: max_retries 不能为负数")
             return False
 
-        success_count = 0
-        for proposal in proposals:
-            logger.info(f"提案: [{proposal.proposal_type}] {proposal.target} — {proposal.reason}")
+        if rules.get("timeout", 0) < 0:
+            print("🚫 符号验证拦截: timeout 不能为负数")
+            return False
 
-            # 2. 构建技能
-            manifest, code, test_code = self.builder.build(
-                proposal, self._failure_buffer
-            )
+        if rules.get("budget_limit", float("inf")) < 0:
+            print("🚫 符号验证拦截: 预算限制不能为负数")
+            return False
 
-            # 3. 验证技能
-            passed, log = self.validator.validate(manifest, code, test_code)
-            if not passed:
-                logger.warning(f"技能验证失败: {manifest.name}\n{log[:500]}")
-                if self.auto_approve:
-                    # auto_approve 模式下，验证失败仍入库（标记为需人工审查）
-                    manifest.status = SkillStatus.APPROVED
-                    logger.info(f"auto_approve: 技能 {manifest.name} 已入库（验证未通过但强制批准）")
-                    success_count += 1
-                else:
-                    manifest.status = SkillStatus.FAILED
-            else:
-                logger.info(f"技能验证通过: {manifest.name}")
-                manifest.status = SkillStatus.APPROVED if self.auto_approve else SkillStatus.TESTING
-                success_count += 1
+        print("🛡️ 核心规则校验通过")
+        return True
 
-            # 4. 入库
-            self.skill_store.save_skill(manifest, code, test_code)
+    # ========== 阶段3: 归类 ==========
 
-        # 清空失败缓存
-        self._failure_buffer.clear()
-        logger.info(f"进化完成: {success_count}/{len(proposals)} 个技能通过验证")
-        return success_count > 0
+    def classify_failure(self, error_signal: Dict[str, Any]) -> FailureType:
+        """
+        失败自动归类 — 使用受保护的规则
+        
+        Args:
+            error_signal: 包含 code 和 message 的错误信号
+        
+        Returns:
+            分类的失败类型
+        """
+        return self.rules_guard.classify(error_signal)
 
-    @property
-    def stats(self) -> Dict:
-        """引擎统计"""
-        return {
-            "total_tasks": len(self._task_history),
-            "successes": sum(1 for t in self._task_history if t.outcome == TaskOutcome.SUCCESS),
-            "failures": sum(1 for t in self._task_history if t.outcome != TaskOutcome.SUCCESS),
-            "evolution_cycles": self._evolution_count,
-            "buffered_failures": len(self._failure_buffer),
-            "total_skills": len(self.skill_store.list_skills()),
+    # ========== 快照 & 回滚 ==========
+
+    def _take_snapshot(self, skill: Skill) -> SkillSnapshot:
+        """修复前对技能状态做深拷贝快照"""
+        snap = SkillSnapshot(
+            snapshot_id=str(uuid.uuid4())[:8],
+            skill_id=skill.skill_id,
+            skill_state=copy.deepcopy(skill.to_dict()),
+            error_count_at_snapshot=skill.error_count,
+        )
+        
+        if skill.skill_id not in self._snapshots:
+            self._snapshots[skill.skill_id] = []
+        
+        self._snapshots[skill.skill_id].append(snap)
+        
+        # 只保留最近 MAX_SNAPSHOTS_PER_SKILL 个快照
+        if len(self._snapshots[skill.skill_id]) > self.MAX_SNAPSHOTS_PER_SKILL:
+            self._snapshots[skill.skill_id] = self._snapshots[skill.skill_id][-self.MAX_SNAPSHOTS_PER_SKILL:]
+        
+        self.store.save_snapshots(skill.skill_id, self._snapshots[skill.skill_id])
+        print(f"📸 快照已保存: {snap.snapshot_id} (错误数={snap.error_count_at_snapshot})")
+        return snap
+
+    def _rollback(self, skill: Skill, snapshot: SkillSnapshot) -> Skill:
+        """回滚技能到指定快照状态"""
+        restored = Skill.from_dict(snapshot.skill_state)
+        self.skill_registry[skill.skill_id] = restored
+        self.store.save_skill(restored)
+        print(f"⏪ 已回滚技能 [{skill.name}] 到快照 {snapshot.snapshot_id}")
+        print(f"   错误数: {skill.error_count} → {snapshot.error_count_at_snapshot}")
+        return restored
+
+    def _detect_regression(self, skill: Skill, snapshot: SkillSnapshot) -> bool:
+        """检测是否发生回归：修复后错误数显著增加"""
+        before = snapshot.error_count_at_snapshot
+        after = skill.error_count
+
+        # 冷启动保护
+        if before < self.MIN_ERRORS_FOR_REGRESSION:
+            return False
+
+        if after > before * self.REGRESSION_MULTIPLIER:
+            print(f"🚨 回归检测: 错误数 {before} → {after} (>{self.REGRESSION_MULTIPLIER}x)")
+            return True
+        return False
+
+    # ========== 执行 & 错误计数 ==========
+
+    def execute_and_count_errors(self, skill: Skill, results: List[Dict[str, Any]]) -> int:
+        """
+        执行后统计错误数，自动更新 skill.error_count
+        
+        Args:
+            skill: 目标技能
+            results: 执行结果列表，每项包含 name, passed, error, severity
+        
+        Returns:
+            错误总数
+        """
+        errors = [r for r in results if not r.get("passed", True)]
+        warnings = [r for r in results if r.get("severity") == "warning" and not r.get("passed", True)]
+        criticals = [r for r in results if r.get("severity") == "critical" and not r.get("passed", True)]
+
+        # critical 算 2 分，error 算 1 分，warning 算 0.5 分
+        error_count = len(criticals) * 2 + (len(errors) - len(criticals)) * 1 + len(warnings) * 0.5
+        error_count = int(error_count)
+
+        old_count = skill.error_count
+        skill.error_count = error_count
+
+        # 输出统计
+        total = len(results)
+        passed = total - len(errors)
+        print(f"\n📊 执行结果统计 [{skill.name}]:")
+        print(f"   总计: {total} | 通过: {passed} | 失败: {len(errors)}")
+        if criticals:
+            print(f"   🔴 严重: {len(criticals)} — {[r['name'] for r in criticals]}")
+        if errors:
+            normal_errors = [r for r in errors if r.get('severity', 'error') == 'error']
+            if normal_errors:
+                print(f"   ❌ 错误: {len(normal_errors)} — {[r['name'] for r in normal_errors]}")
+        if warnings:
+            print(f"   ⚠️ 警告: {len(warnings)} — {[r['name'] for r in warnings]}")
+        print(f"   错误分数: {old_count} → {error_count}")
+
+        self.store.save_skill(skill)
+        return error_count
+
+    # ========== 阶段4: 修复 ==========
+
+    def auto_repair_and_update(
+        self,
+        skill: Skill,
+        failure_type: FailureType,
+        context: Dict[str, Any],
+    ) -> str:
+        """
+        精准修复 & 动态附录更新
+        
+        Args:
+            skill: 要修复的技能
+            failure_type: 失败类型
+            context: 失败上下文
+        
+        Returns:
+            修复方案描述
+        """
+        # 4.0 修复前：拍快照
+        snapshot = self._take_snapshot(skill)
+
+        # 4.1 构造修复 Prompt
+        system_prompt = (
+            "你是一个自动化修复专家。根据以下失败类型和上下文，"
+            "生成一段具体的修复补丁描述（1-3句话）。"
+            "只输出修复方案，不要解释原因。"
+        )
+        user_prompt = (
+            f"技能名称: {skill.name}\n"
+            f"失败类型: {failure_type.value}\n"
+            f"触发条件: {context}\n"
+            f"当前步骤: {skill.steps}\n"
+            f"核心规则: {skill.fixed_core_rules}\n\n"
+            "请生成修复方案："
+        )
+
+        try:
+            patch_strategy = call_llm(system_prompt, user_prompt)
+            print(f"🔧 LLM 生成修复方案: {patch_strategy}")
+        except LLMError as e:
+            fallback = {
+                FailureType.RULE_VIOLATION: "回溯符号约束，生成safe_fallback动作序列",
+                FailureType.PERCEPTION_ERROR: "生成交互式探测动作以消除感知不确定性",
+                FailureType.CONTEXT_HALLUCINATION: "执行环境接地检查，请求澄清或更新实体白名单",
+                FailureType.INCOMPLETE_EXECUTION: "读取最近Checkpoint，生成断点续传指令",
+            }
+            patch_strategy = fallback[failure_type]
+            print(f"⚠️ LLM 调用失败，降级为模板: {patch_strategy}")
+
+        # 4.2 写入动态错误附录
+        new_entry = ErrorAppendixEntry(
+            entry_id=str(uuid.uuid4())[:6],
+            failure_type=failure_type,
+            trigger_condition=str(context),
+            fix_patch=patch_strategy,
+        )
+        skill.dynamic_error_appendix.append(new_entry)
+        self.appendix_vector_store.append(new_entry)
+
+        # 只保留最近 MAX_APPENDIX_SIZE 条记录
+        if len(self.appendix_vector_store) > self.MAX_APPENDIX_SIZE:
+            self.appendix_vector_store = self.appendix_vector_store[-self.MAX_APPENDIX_SIZE:]
+
+        # 4.3 记录修复尝试
+        attempt = FixAttempt(
+            attempt_id=str(uuid.uuid4())[:8],
+            entry_id=new_entry.entry_id,
+            skill_id=skill.skill_id,
+            failure_type=failure_type.value,
+            trigger_condition=str(context),
+            fix_patch=patch_strategy,
+            outcome=AttemptOutcome.SUCCESS,
+            error_before=snapshot.error_count_at_snapshot,
+            error_after=skill.error_count,
+        )
+
+        # 4.4 回归检测
+        if self._detect_regression(skill, snapshot):
+            attempt.outcome = AttemptOutcome.REGRESSION
+            attempt.notes = f"回归! 错误数 {snapshot.error_count_at_snapshot} → {skill.error_count}，触发回滚"
+            self.fix_history.append(attempt)
+            self.store.save_fix_history(self.fix_history)
+
+            # 自动回滚
+            skill = self._rollback(skill, snapshot)
+            attempt.outcome = AttemptOutcome.ROLLBACK
+        else:
+            self.fix_history.append(attempt)
+
+        self.store.save_skill(skill)
+        self.store.save_appendix(self.appendix_vector_store)
+        self.store.save_fix_history(self.fix_history)
+        print(f"💾 修复经验已写入动态附录 (ID: {new_entry.entry_id})")
+
+        return patch_strategy
+
+    # ========== 阶段5: 晋升 ==========
+
+    def check_promotion_threshold(self, skill: Skill, threshold: int = 5):
+        """
+        晋升机制：动态经验 -> 固定规则的安全转化
+        
+        Args:
+            skill: 要检查的技能
+            threshold: 命中次数阈值
+        """
+        for entry in skill.dynamic_error_appendix:
+            if entry.hit_count >= threshold:
+                print(f"🚀 触发晋升提案: 附录 [{entry.entry_id}] 命中 {entry.hit_count} 次")
+                print(f"   ➡️ 建议将 '{entry.fix_patch}' 固化为固定核心规则，请人工审核！")
+
+    # ========== 诊断报告 ==========
+
+    def get_report(self, skill_id: Optional[str] = None) -> Dict[str, Any]:
+        """
+        生成诊断报告
+        
+        Args:
+            skill_id: 可选，指定技能ID
+        
+        Returns:
+            包含统计信息的报告字典
+        """
+        attempts = self.fix_history
+        if skill_id:
+            attempts = [a for a in attempts if a.skill_id == skill_id]
+
+        total = len(attempts)
+        successes = sum(1 for a in attempts if a.outcome == AttemptOutcome.SUCCESS)
+        rollbacks = sum(1 for a in attempts if a.outcome == AttemptOutcome.ROLLBACK)
+        regressions = sum(1 for a in attempts if a.outcome == AttemptOutcome.REGRESSION)
+
+        report = {
+            "总尝试次数": total,
+            "成功": successes,
+            "回滚": rollbacks,
+            "回归检测": regressions,
+            "成功率": f"{successes/total*100:.1f}%" if total > 0 else "N/A",
+            "最近5次尝试": [
+                {
+                    "时间": a.created_at,
+                    "技能": a.skill_id,
+                    "类型": a.failure_type,
+                    "结果": a.outcome.value,
+                    "修复方案": a.fix_patch[:50] + "..." if len(a.fix_patch) > 50 else a.fix_patch,
+                }
+                for a in attempts[-5:]
+            ],
         }
+        return report
